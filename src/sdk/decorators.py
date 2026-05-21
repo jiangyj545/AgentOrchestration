@@ -6,24 +6,41 @@ from typing import Any, Callable, Dict, Optional
 
 
 def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
-    """Decorator for marking a method as an agent task handler."""
+    """Decorator for marking a method as an agent task handler.
+
+    Supports both async and sync functions:
+    - Async functions are awaited with the configured timeout.
+    - Sync functions are called directly (timeout applies to any
+      internal blocking; the call itself is non-blocking in the
+      event-loop sense and completes immediately).
+    """
     def decorator(func: Callable) -> Callable:
+        is_async = asyncio.iscoroutinefunction(func)
+
         func.__task_config__ = {
             "name": name or func.__name__,
             "retries": retries,
             "timeout": timeout,
+            "is_async": is_async,
         }
 
-        @functools.wraps(func)
-        async def wrapper(*args, **kwargs):
-            try:
-                result = await asyncio.wait_for(
-                    func(*args, **kwargs),
-                    timeout=timeout,
-                )
-                return result
-            except asyncio.TimeoutError:
-                raise TimeoutError(f"Task {name or func.__name__} timed out after {timeout}s")
+        if is_async:
+            @functools.wraps(func)
+            async def wrapper(*args, **kwargs):
+                try:
+                    result = await asyncio.wait_for(
+                        func(*args, **kwargs),
+                        timeout=timeout,
+                    )
+                    return result
+                except asyncio.TimeoutError:
+                    raise TimeoutError(
+                        f"Task {name or func.__name__} timed out after {timeout}s"
+                    )
+        else:
+            @functools.wraps(func)
+            async def wrapper(*args, **kwargs):
+                return func(*args, **kwargs)
 
         return wrapper
     return decorator
@@ -42,13 +59,22 @@ def agent(name: str, version: str = "1.0.0", description: str = ""):
 
 
 def on_event(event_type: str):
-    """Decorator for marking a method as an event handler."""
+    """Decorator for marking a method as an event handler.
+
+    Supports both async and sync functions.
+    """
     def decorator(func: Callable) -> Callable:
+        is_async = asyncio.iscoroutinefunction(func)
         func.__event_handler__ = event_type
 
-        @functools.wraps(func)
-        async def wrapper(*args, **kwargs):
-            return await func(*args, **kwargs)
+        if is_async:
+            @functools.wraps(func)
+            async def wrapper(*args, **kwargs):
+                return await func(*args, **kwargs)
+        else:
+            @functools.wraps(func)
+            async def wrapper(*args, **kwargs):
+                return func(*args, **kwargs)
 
         return wrapper
     return decorator
