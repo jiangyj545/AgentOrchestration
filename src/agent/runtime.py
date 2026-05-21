@@ -1,9 +1,9 @@
 """Agent Runtime — Manages agent process lifecycle."""
-
 import os
 import signal
 import subprocess
 import logging
+import threading
 from enum import Enum
 from typing import Dict, Optional
 
@@ -22,6 +22,34 @@ class AgentRuntime:
     def __init__(self):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
+        self._drain_threads: Dict[str, list] = {}
+
+    @staticmethod
+    def _drain_pipe(pipe, log_fn, prefix: str):
+        """Consume lines from a pipe to prevent OS buffer deadlock."""
+        try:
+            for line in pipe:
+                log_fn("[%s] %s", prefix, line.rstrip())
+        except (ValueError, OSError):
+            pass  # pipe closed
+
+    def _start_drain_tasks(self, agent_id: str, proc: subprocess.Popen):
+        """Spawn daemon threads to drain stdout and stderr."""
+        threads = []
+        for pipe, log_fn, prefix in [
+            (proc.stdout, logger.info, agent_id),
+            (proc.stderr, logger.warning, f"{agent_id}/err"),
+        ]:
+            if pipe is not None:
+                t = threading.Thread(
+                    target=self._drain_pipe,
+                    args=(pipe, log_fn, prefix),
+                    daemon=True,
+                    name=f"drain-{prefix}",
+                )
+                t.start()
+                threads.append(t)
+        self._drain_threads[agent_id] = threads
 
     def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
         if agent_id in self._processes and self._processes[agent_id].poll() is None:
@@ -43,6 +71,7 @@ class AgentRuntime:
             )
             self._processes[agent_id] = proc
             self._states[agent_id] = RuntimeState.RUNNING
+            self._start_drain_tasks(agent_id, proc)
             logger.info(f"Agent {agent_id} started (PID: {proc.pid})")
             return True
         except Exception as e:
