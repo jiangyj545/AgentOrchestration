@@ -1,8 +1,12 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import logging
+from collections import deque
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class StepStatus(Enum):
@@ -14,10 +18,18 @@ class StepStatus(Enum):
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        dependencies: Optional[List[str]] = None,
+        retries: int = 0,
+        timeout: int = 300,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
+        self.dependencies = dependencies or []
         self.retries = retries
         self.timeout = timeout
         self.status = StepStatus.PENDING
@@ -42,10 +54,85 @@ class Workflow:
     def get_step(self, step_id: str) -> Optional[WorkflowStep]:
         return self._step_map.get(step_id)
 
+    def _build_dependency_graph(self) -> Dict[str, Set[str]]:
+        """Build adjacency list: step_id -> set of dependent step_ids (reverse deps)."""
+        graph: Dict[str, Set[str]] = {step.id: set() for step in self.steps}
+        for step in self.steps:
+            for dep_id in step.dependencies:
+                if dep_id in graph:
+                    graph[dep_id].add(step.id)
+        return graph
+
+    def _detect_cycle(self) -> Optional[List[str]]:
+        """DFS cycle detection. Returns the cycle path if found, else None."""
+        WHITE, GRAY, BLACK = 0, 1, 2
+        color: Dict[str, int] = {step.id: WHITE for step in self.steps}
+        path: Dict[str, Optional[str]] = {step.id: None for step in self.steps}
+
+        def dfs(node_id: str) -> Optional[List[str]]:
+            color[node_id] = GRAY
+            step = self._step_map.get(node_id)
+            if not step:
+                color[node_id] = BLACK
+                return None
+            for dep_id in step.dependencies:
+                if dep_id not in self._step_map:
+                    continue
+                if color[dep_id] == GRAY:
+                    # Reconstruct cycle
+                    cycle = [dep_id]
+                    cur = node_id
+                    while cur != dep_id:
+                        cycle.append(cur)
+                        cur = path.get(cur)
+                        if cur is None:
+                            break
+                    cycle.append(dep_id)
+                    return list(reversed(cycle))
+                if color[dep_id] == WHITE:
+                    path[dep_id] = node_id
+                    result = dfs(dep_id)
+                    if result:
+                        return result
+            color[node_id] = BLACK
+            return None
+
+        for step in self.steps:
+            if color[step.id] == WHITE:
+                result = dfs(step.id)
+                if result:
+                    return result
+        return None
+
+    def validate(self) -> List[str]:
+        """Validate the workflow graph. Returns list of error messages (empty = valid)."""
+        errors: List[str] = []
+        step_ids = {step.id for step in self.steps}
+
+        # Check for missing dependencies
+        for step in self.steps:
+            for dep_id in step.dependencies:
+                if dep_id not in step_ids:
+                    errors.append(
+                        f"Step '{step.name}' ({step.id}) depends on unknown step ID '{dep_id}'"
+                    )
+
+        # Check for cycles
+        cycle = self._detect_cycle()
+        if cycle:
+            names = [
+                (self._step_map[sid].name if sid in self._step_map else sid)
+                for sid in cycle
+            ]
+            errors.append(f"Cyclic dependency detected: {' -> '.join(names)}")
+
+        return errors
+
 
 class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
+        self._audit_log: List[Dict[str, Any]] = []
 
     def create_workflow(self, name: str, description: str = "") -> Workflow:
         workflow = Workflow(name, description)
@@ -61,23 +148,104 @@ class WorkflowManager:
     def delete_workflow(self, workflow_id: str) -> bool:
         return self._workflows.pop(workflow_id, None) is not None
 
+    def _record_audit(
+        self,
+        workflow_id: str,
+        step_id: str,
+        event: str,
+        detail: str = "",
+    ) -> None:
+        self._audit_log.append({
+            "workflow_id": workflow_id,
+            "step_id": step_id,
+            "event": event,
+            "detail": detail,
+        })
+
     def execute_workflow(self, workflow_id: str) -> bool:
         workflow = self._workflows.get(workflow_id)
         if not workflow:
             return False
 
+        # Validate before execution — reject invalid graphs early
+        validation_errors = workflow.validate()
+        if validation_errors:
+            for err in validation_errors:
+                logger.warning("Workflow %s validation failed: %s", workflow_id, err)
+                self._record_audit(workflow_id, "", "validation_error", err)
+            workflow.status = StepStatus.FAILED
+            return False
+
         workflow.status = StepStatus.RUNNING
+        completed: Set[str] = set()
+        failed: Set[str] = set()
+
+        # Build reverse dependency map (fan-in): step_id -> set of steps that depend on it
+        dependents: Dict[str, Set[str]] = {step.id: set() for step in workflow.steps}
         for step in workflow.steps:
-            step.status = StepStatus.RUNNING
-            try:
-                result = step.handler()
-                step.result = result
-                step.status = StepStatus.COMPLETED
-            except Exception as e:
-                step.error = str(e)
-                step.status = StepStatus.FAILED
+            for dep_id in step.dependencies:
+                if dep_id in dependents:
+                    dependents[dep_id].add(step.id)
+
+        # Track which steps are blocked by unresolved dependencies
+        remaining = set(workflow._step_map.keys())
+
+        while remaining:
+            # Find steps whose dependencies are all satisfied (fan-in ready)
+            ready = []
+            for step_id in remaining:
+                step = workflow._step_map[step_id]
+                unresolved = [
+                    d for d in step.dependencies
+                    if d in failed or (d in remaining and d not in completed)
+                ]
+                if not unresolved:
+                    ready.append(step)
+
+            if not ready:
+                # All remaining steps are blocked by failures — fan-in deadlock
+                for sid in list(remaining):
+                    step = workflow._step_map[sid]
+                    step.status = StepStatus.SKIPPED
+                    step.error = "Skipped: dependency failure in fan-in join"
+                    self._record_audit(
+                        workflow_id, sid, "skipped",
+                        f"Dependency failure preserved; step '{step.name}' skipped",
+                    )
+                    remaining.discard(sid)
                 workflow.status = StepStatus.FAILED
-                return False
+                logger.warning(
+                    "Workflow %s: fan-in join blocked, %d steps skipped",
+                    workflow_id, len(failed),
+                )
+                break
+
+            for step in ready:
+                step.status = StepStatus.RUNNING
+                try:
+                    result = step.handler()
+                    step.result = result
+                    step.status = StepStatus.COMPLETED
+                    completed.add(step.id)
+                    self._record_audit(workflow_id, step.id, "completed", "")
+                except Exception as e:
+                    step.error = str(e)
+                    step.status = StepStatus.FAILED
+                    failed.add(step.id)
+                    remaining.discard(step.id)
+                    self._record_audit(
+                        workflow_id, step.id, "failed",
+                        f"Error: {str(e)[:200]}",
+                    )
+                    logger.error(
+                        "Step '%s' (%s) failed: %s", step.name, step.id, e,
+                    )
+                finally:
+                    remaining.discard(step.id)
+
+        if failed:
+            workflow.status = StepStatus.FAILED
+            return False
 
         workflow.status = StepStatus.COMPLETED
         return True
