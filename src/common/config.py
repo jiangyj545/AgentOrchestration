@@ -6,7 +6,9 @@ from typing import Any, Dict, Optional
 
 
 class Config:
-    def __init__(self, config_path: Optional[str] = None):
+    ENV_KEY_MAP: Dict[str, str] = {}
+
+    def __init__(self, config_path: Optional[str] = None) -> None:
         self._data: Dict[str, Any] = {}
         if config_path:
             self.load(config_path)
@@ -20,8 +22,15 @@ class Config:
         prefix = "AO_"
         for key, value in os.environ.items():
             if key.startswith(prefix):
-                config_key = key[len(prefix):].lower().replace("_", ".")
+                env_key = key[len(prefix):]
+                if env_key in self.ENV_KEY_MAP:
+                    config_key = self.ENV_KEY_MAP[env_key]
+                else:
+                    config_key = self._env_key_to_config_key(env_key)
                 self._set_nested(config_key, value)
+
+    def _env_key_to_config_key(self, env_key: str) -> str:
+        return env_key.lower().replace("__", ".")
 
     def _set_nested(self, key: str, value: Any) -> None:
         parts = key.split(".")

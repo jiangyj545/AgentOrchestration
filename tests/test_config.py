@@ -32,6 +32,55 @@ class TestConfig:
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
 
+    def test_env_single_underscore_preserved(self, monkeypatch):
+        monkeypatch.setenv("AO_API_URL", "http://example.com")
+        config = Config()
+        assert config.get("api_url") == "http://example.com"
+
+    def test_env_double_underscore_becomes_dot(self, monkeypatch):
+        monkeypatch.setenv("AO_API__URL", "http://example.com")
+        config = Config()
+        assert config.get("api.url") == "http://example.com"
+
+    def test_env_mixed_case_with_double_underscore(self, monkeypatch):
+        monkeypatch.setenv("AO_DATABASE__HOST", "localhost")
+        monkeypatch.setenv("AO_DATABASE__PORT", "5432")
+        config = Config()
+        assert config.get("database.host") == "localhost"
+        assert config.get("database.port") == "5432"
+
+    def test_env_single_underscore_literal(self, monkeypatch):
+        monkeypatch.setenv("AO_MY_KEY", "myvalue")
+        config = Config()
+        assert config.get("my_key") == "myvalue"
+
+    def test_env_triple_underscore(self, monkeypatch):
+        monkeypatch.setenv("AO_API___URL", "http://example.com")
+        config = Config()
+        assert config.get("api._url") == "http://example.com"
+
+    def test_env_multiple_nesting(self, monkeypatch):
+        monkeypatch.setenv("AO_SERVER__DATABASE__PRIMARY__HOST", "db1.example.com")
+        config = Config()
+        assert config.get("server.database.primary.host") == "db1.example.com"
+
+    def test_env_key_map_override(self, monkeypatch):
+        class CustomConfig(Config):
+            ENV_KEY_MAP = {"SPECIAL_KEY": "override.path"}
+
+        monkeypatch.setenv("AO_SPECIAL_KEY", "special_value")
+        config = CustomConfig()
+        assert config.get("override.path") == "special_value"
+
+    def test_env_key_map_takes_precedence(self, monkeypatch):
+        class CustomConfig(Config):
+            ENV_KEY_MAP = {"API__URL": "custom.path"}
+
+        monkeypatch.setenv("AO_API__URL", "http://example.com")
+        config = CustomConfig()
+        assert config.get("custom.path") == "http://example.com"
+        assert config.get("api.url") is None
+
 # 2019-02-01T18:58:35 update
 
 # 2019-07-31T13:45:15 update
