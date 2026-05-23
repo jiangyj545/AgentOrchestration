@@ -1,9 +1,14 @@
 """Metrics collection and reporting."""
 
+import math
 import time
 from collections import defaultdict
 from typing import Dict, List
 from threading import Lock
+
+
+class NonFiniteGaugeError(ValueError):
+    """Raised when a non-finite value (NaN or Inf) is passed to gauge()."""
 
 
 class MetricsCollector:
@@ -19,6 +24,11 @@ class MetricsCollector:
             self._counters[metric] += value
 
     def gauge(self, metric: str, value: float) -> None:
+        if not math.isfinite(value):
+            raise NonFiniteGaugeError(
+                f"Gauge '{metric}' rejected non-finite value: {value!r}. "
+                "Only finite float/int values are allowed for JSON-compatible export."
+            )
         with self._lock:
             self._gauges[metric] = value
 

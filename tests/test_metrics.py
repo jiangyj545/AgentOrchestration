@@ -1,5 +1,6 @@
+import math
 import pytest
-from src.common.metrics import MetricsCollector
+from src.common.metrics import MetricsCollector, NonFiniteGaugeError
 
 
 class TestMetricsCollector:
@@ -30,6 +31,67 @@ class TestMetricsCollector:
         time.sleep(0.01)
         duration = self.metrics.stop_timer("operation")
         assert duration > 0.005
+
+
+class TestGaugeFiniteValidation:
+    """Regression tests for #3055: Reject non-finite gauge values."""
+
+    def setup_method(self):
+        self.metrics = MetricsCollector()
+
+    def test_gauge_rejects_nan(self):
+        """NaN values must be rejected to keep snapshots JSON-compatible."""
+        with pytest.raises(NonFiniteGaugeError):
+            self.metrics.gauge("cpu.temp", float("nan"))
+        # Verify NaN was NOT stored
+        snapshot = self.metrics.snapshot()
+        assert "cpu.temp" not in snapshot["gauges"]
+
+    def test_gauge_rejects_positive_infinity(self):
+        """Positive infinity must be rejected."""
+        with pytest.raises(NonFiniteGaugeError):
+            self.metrics.gauge("queue.size", float("inf"))
+        snapshot = self.metrics.snapshot()
+        assert "queue.size" not in snapshot["gauges"]
+
+    def test_gauge_rejects_negative_infinity(self):
+        """Negative infinity must be rejected."""
+        with pytest.raises(NonFiniteGaugeError):
+            self.metrics.gauge("balance", float("-inf"))
+        snapshot = self.metrics.snapshot()
+        assert "balance" not in snapshot["gauges"]
+
+    def test_gauge_accepts_zero(self):
+        """Zero is finite and must be accepted."""
+        self.metrics.gauge("counter.reset", 0.0)
+        snapshot = self.metrics.snapshot()
+        assert snapshot["gauges"]["counter.reset"] == 0.0
+
+    def test_gauge_accepts_negative_finite(self):
+        """Negative finite values are valid (e.g., temperature offsets)."""
+        self.metrics.gauge("temp.offset", -40.5)
+        snapshot = self.metrics.snapshot()
+        assert snapshot["gauges"]["temp.offset"] == -40.5
+
+    def test_gauge_accepts_very_large_finite(self):
+        """Very large but finite numbers should be accepted."""
+        self.metrics.gauge("big.number", 1e308)
+        snapshot = self.metrics.snapshot()
+        assert snapshot["gauges"]["big.number"] == 1e308
+
+    def test_nonfinite_error_is_valueerror_subclass(self):
+        """NonFiniteGaugeError must be a ValueError for broad compatibility."""
+        with pytest.raises(ValueError):  # parent class match
+            self.metrics.gauge("x", float("nan"))
+
+    def test_nan_does_not_corrupt_existing_gauges(self):
+        """A rejected NaN must not affect previously stored gauges."""
+        self.metrics.gauge("good.metric", 42.0)
+        with pytest.raises(NonFiniteGaugeError):
+            self.metrics.gauge("bad.metric", float("nan"))
+        snapshot = self.metrics.snapshot()
+        assert snapshot["gauges"]["good.metric"] == 42.0
+        assert "bad.metric" not in snapshot["gauges"]
 
 # 2019-07-16T09:29:21 update
 
