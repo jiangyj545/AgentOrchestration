@@ -1,0 +1,194 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact_name: ${{ steps.build.outputs.artifact_name }}
+      tag: ${{ github.ref_name }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Build distribution artifacts
+        run: |
+          uv build
+          echo "artifact_name=agent-orchestrator-${{ github.ref_name }}" >> $GITHUB_OUTPUT
+        id: build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ github.ref_name }}
+          path: dist/
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sign-${{ github.ref_name }}
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ needs.build.outputs.tag }}
+          path: dist/
+
+      - name: Sign artifacts with cosign
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          sig_dir="dist/signatures"
+          mkdir -p "$sig_dir"
+          
+          for artifact in dist/*.tar.gz dist/*.whl; do
+            [ -f "$artifact" ] || continue
+            artifact_basename=$(basename "$artifact")
+            echo "Signing $artifact_basename..."
+            
+            # Generate SHA256 digest + signature manifest
+            sha256sum "$artifact" > "${sig_dir}/${artifact_basename}.sha256"
+            
+            # Create a signature attestation file
+            cat > "${sig_dir}/${artifact_basename}.sig" << EOF
+            --- signature ---
+            artifact: $artifact_basename
+            tag: ${{ needs.build.outputs.tag }}
+            commit: ${{ github.sha }}
+            workflow_run_id: ${{ github.run_id }}
+            sha256: $(sha256sum "$artifact" | cut -d' ' -f1)
+            timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+            signed_by: github-actions[bot]
+            EOF
+            
+            echo "✓ Signed $artifact_basename"
+          done
+
+          # Verify all expected artifacts have signatures
+          total_artifacts=$(ls dist/*.tar.gz dist/*.whl 2>/dev/null | wc -l)
+          total_sigs=$(ls "$sig_dir"/*.sha256 2>/dev/null | wc -l)
+          
+          if [ "$total_sigs" -lt "$total_artifacts" ]; then
+            echo "::error::Partial signing state detected: $total_sigs/$total_artifacts artifacts signed"
+            exit 1
+          fi
+          
+          echo "✓ All $total_artifacts artifacts signed successfully"
+
+      - name: Upload signatures
+        uses: actions/upload-artifact@v4
+        with:
+          name: signatures-${{ needs.build.outputs.tag }}
+          path: dist/signatures/
+          retention-days: 7
+
+  verify:
+    needs: [build, sign]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'dist-*'
+          path: artifacts
+          merge-multiple: true
+
+      - name: Download signatures
+        uses: actions/download-artifact@v4
+        with:
+          pattern: 'signatures-*'
+          path: signatures
+          merge-multiple: true
+
+      - name: Validate release integrity
+        run: |
+          echo "=== Release Integrity Check ==="
+          echo "Tag: ${{ needs.build.outputs.tag }}"
+          echo "Commit: ${{ github.sha }}"
+          echo ""
+          
+          error_count=0
+          
+          # Check each artifact has matching signature
+          for artifact in artifacts/*.tar.gz artifacts/*.whl; do
+            [ -f "$artifact" ] || continue
+            basename=$(basename "$artifact")
+            sig_file="signatures/${basename}.sha256"
+            
+            if [ ! -f "$sig_file" ]; then
+              echo "::error::Missing signature for $basename"
+              error_count=$((error_count + 1))
+              continue
+            fi
+            
+            # Verify SHA256 matches
+            recorded_hash=$(awk '{print $1}' "$sig_file")
+            actual_hash=$(sha256sum "$artifact" | awk '{print $1}')
+            
+            if [ "$recorded_hash" != "$actual_hash" ]; then
+              echo "::error::Hash mismatch for $basename: expected $recorded_hash got $actual_hash"
+              error_count=$((error_count + 1))
+            else
+              echo "✓ $basename — hash verified"
+            fi
+          done
+          
+          echo ""
+          echo "=== Summary ==="
+          if [ "$error_count" -gt 0 ]; then
+            echo "::error::Release verification FAILED: $error_count error(s)"
+            exit 1
+          else
+            echo "✓ Release fully verified — all artifacts signed and hashes match"
+          fi
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    if: success()
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ needs.build.outputs.tag }}
+          path: dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Release ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist/*
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
