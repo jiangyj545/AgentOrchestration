@@ -1,12 +1,28 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
+import hashlib
+import hmac
+import time
+import secrets
+from fastapi import APIRouter, HTTPException, Depends, Header
 from typing import List, Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
 
 router = APIRouter()
 registry = AgentRegistry()
+
+# In-memory token store for websocket sessions (production would use Redis)
+_ws_tokens: Dict[str, dict] = {}
+_TOKEN_EXPIRY = 3600  # 1 hour
+
+
+def _verify_auth(authorization: str = Header(...)) -> str:
+    """Dependency: validate Bearer token and return identity."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid authorization")
+    # Strip prefix — production would validate against session/JWT
+    return authorization[7:]
 
 
 @router.get("/agents")
@@ -53,6 +69,43 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.post("/auth/ws-token")
+async def mint_ws_token(identity: str = Depends(_verify_auth)):
+    """Mint a short-lived websocket token. Requires valid auth (not a public endpoint)."""
+    raw = secrets.token_hex(32)
+    sig = hmac.new(
+        key=identity.encode("utf-8"),
+        msg=raw.encode("utf-8"),
+        digestmod=hashlib.sha256,
+    ).hexdigest()[:48]
+    token = f"ws_v1.{raw}.{sig}"
+    _ws_tokens[token] = {
+        "identity": identity,
+        "created": time.time(),
+        "expires": time.time() + _TOKEN_EXPIRY,
+    }
+    # Cleanup expired tokens
+    now = time.time()
+    expired = [t for t, d in _ws_tokens.items() if d["expires"] < now]
+    for t in expired:
+        del _ws_tokens[t]
+    return {"token": token, "expires_in": _TOKEN_EXPIRY}
+
+
+@router.get("/auth/ws-token/validate")
+async def validate_ws_token(token: str, authorization: str = Header(...)) -> dict:
+    """Validate a websocket token. Requires auth to prevent enumeration."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if token not in _ws_tokens:
+        raise HTTPException(status_code=404, detail="Token not found")
+    data = _ws_tokens[token]
+    if time.time() > data["expires"]:
+        del _ws_tokens[token]
+        raise HTTPException(status_code=401, detail="Token expired")
+    return {"valid": True, "identity": data["identity"], "expires_in": int(data["expires"] - time.time())}
 
 # 2019-03-18T11:10:18 update
 

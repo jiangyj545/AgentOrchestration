@@ -11,8 +11,11 @@ logger = logging.getLogger(__name__)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
+    # Paths that explicitly do NOT require authentication
+    _PUBLIC_PATHS = {"/api/v2/auth/token"}
+
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
+        if request.url.path.startswith("/api/v2") and request.url.path not in self._PUBLIC_PATHS:
             token = request.headers.get("Authorization", "")
             if not token.startswith("Bearer "):
                 return Response(status_code=401, content="Unauthorized")
