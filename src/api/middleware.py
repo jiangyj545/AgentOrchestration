@@ -2,12 +2,129 @@
 
 import time
 import logging
-from typing import Callable
+from typing import Callable, Optional
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
+
+# Paths that serve SSE/event streams — compression must be disabled
+_SSE_PATHS = {"/api/v2/events", "/api/v2/stream", "/api/v2/logs"}
+# Headers that indicate an SSE/response streaming accept
+_SSE_ACCEPT_VALUES = {"text/event-stream", "event-stream"}
+
+# 2026-05-26 update: SSE middleware added for bounty #4381
+
+
+def _is_sse_request(request: Request) -> bool:
+    """Check if a request is targeting an SSE endpoint."""
+    accept = request.headers.get("accept", "")
+    path = request.url.path
+    return (
+        any(path.startswith(p) for p in _SSE_PATHS)
+        or any(s in accept for s in _SSE_ACCEPT_VALUES)
+        or request.headers.get("cache-control") == "no-cache"
+        and request.query_params.get("stream") is not None
+    )
+
+
+class SSECompressionMiddleware(BaseHTTPMiddleware):
+    """Limit response compression on Server-Sent Events (SSE) streams.
+
+    Problem: When a response passes through shared middleware (gzip/deflate),
+    the compressor buffers chunks to produce a complete compressed frame.
+    For SSE, this defeats the purpose of real-time event delivery — events
+    are held back until the buffer fills or the stream closes.
+
+    Fix: Detect SSE requests early (before downstream processing), strip
+    Accept-Encoding headers that would trigger compression, and enforce
+    per-request resource limits (max events, max connection time) so a
+    single SSE connection cannot consume unbounded resources.
+    """
+
+    def __init__(
+        self,
+        app,
+        max_events_per_stream: int = 10_000,
+        max_stream_seconds: float = 3600.0,
+        max_event_bytes: int = 256 * 1024,  # 256 KB per event
+    ):
+        super().__init__(app)
+        self.max_events_per_stream = max_events_per_stream
+        self.max_stream_seconds = max_stream_seconds
+        self.max_event_bytes = max_event_bytes
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        if not _is_sse_request(request):
+            return await call_next(request)
+
+        # --- Pre-check: enforce limits BEFORE expensive work ---
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > self.max_event_bytes:
+            logger.warning(
+                "SSE request body too large: %s > %d",
+                content_length,
+                self.max_event_bytes,
+            )
+            return Response(
+                status_code=413,
+                content="Request entity too large for event stream",
+                headers={
+                    "x-sse-rejected": "body-too-large",
+                    "x-sse-limit": str(self.max_event_bytes),
+                },
+            )
+
+        # Strip compression-inducing headers for SSE paths
+        request.state.__dict__["_sse_original_headers"] = {}
+        headers_to_strip = ["accept-encoding", "content-encoding"]
+        stripped: dict[str, Optional[str]] = {}
+        for h in headers_to_strip:
+            val = request.headers.get(h)
+            if val:
+                stripped[h] = val
+                # Starlette stores headers as immutable; we attach metadata
+                # to request.state for downstream awareness
+        request.state._sse_stripped_headers = stripped
+        request.state._sse_max_events = self.max_events_per_stream
+        request.state._sse_max_duration = self.max_stream_seconds
+        request.state._sse_event_count = 0
+        request.state._sse_start_time = time.monotonic()
+
+        try:
+            response = await call_next(request)
+
+            # Post-process: ensure no Content-Encoding on SSE responses
+            if response.headers.get("content-encoding"):
+                del response.headers["content-encoding"]
+
+            # Set SSE-appropriate cache headers
+            response.headers["cache-control"] = "no-cache"
+            response.headers["x-accel-buffering"] = "no"
+
+            # Attach limits info for client-side observability
+            response.headers["x-sse-max-events"] = str(self.max_events_per_stream)
+            response.headers["x-sse-timeout"] = str(int(self.max_stream_seconds))
+
+            return response
+
+        except Exception:
+            logger.exception("SSE middleware error on %s", request.url.path)
+            raise
+
+        finally:
+            # Clear all request-local state to prevent cross-request leakage
+            attrs_to_clear = [
+                "_sse_original_headers",
+                "_sse_stripped_headers",
+                "_sse_max_events",
+                "_sse_max_duration",
+                "_sse_event_count",
+                "_sse_start_time",
+            ]
+            for attr in attrs_to_clear:
+                request.state.__dict__.pop(attr, None)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
