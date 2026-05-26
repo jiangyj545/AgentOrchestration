@@ -2,12 +2,41 @@
 
 import time
 import logging
-from typing import Callable
+from typing import Callable, Set
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
+
+# HTTP methods that are explicitly allowed through the method middleware.
+# TRACE is intentionally excluded — it can be used for cross-site tracing (XST) attacks.
+ALLOWED_METHODS: Set[str] = {"GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"}
+
+
+class MethodMiddleware(BaseHTTPMiddleware):
+    """Block unsafe HTTP methods (e.g., TRACE, CONNECT) before they reach application handlers.
+
+    Placed first in the middleware stack so that no downstream handler processes
+    a request with a disallowed method.  This prevents request-integrity issues
+    where an unsafe method could leak state or bypass guards that assume only
+    standard methods are present.
+    """
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        if request.method not in ALLOWED_METHODS:
+            logger.warning(
+                "Blocked unsafe method %s on %s from %s",
+                request.method,
+                request.url.path,
+                request.client.host if request.client else "unknown",
+            )
+            return Response(
+                status_code=405,
+                content=f"Method {request.method} not allowed",
+                headers={"Allow": ", ".join(sorted(ALLOWED_METHODS))},
+            )
+        return await call_next(request)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
